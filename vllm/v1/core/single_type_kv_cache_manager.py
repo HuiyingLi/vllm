@@ -985,21 +985,28 @@ class FullAttentionManager(SingleTypeKVCacheManager):
         request: Request,
         num_tokens: int,
     ) -> None:
-        """Cache the prompt tail when it ends inside a cache block.
+        """Cache the tail when it ends inside a cache block.
 
-        Only the final prompt hash boundary is registered as a partial
-        prefix-cache entry; intermediate hash boundaries inside the same cache
-        block are intentionally skipped.
+        One hash boundary per cache block is registered as a partial
+        prefix-cache entry: the final prompt boundary, then, once decode is
+        past the prompt, the latest hit-aligned boundary. That is where a
+        request extending this one (the next turn) resumes, next to the
+        recurrent state `MambaManager` keeps there.
         """
         hash_block_size = self.block_pool.hash_block_size
+        num_hashed_tokens = len(request.block_hashes) * hash_block_size
         boundary_tokens = min(
             get_reusable_prefix_length(
                 request.num_prompt_tokens,
                 num_hash_lookahead_tokens=self.block_pool.num_hash_lookahead_tokens,
                 alignment_tokens=hash_block_size,
             ),
-            len(request.block_hashes) * hash_block_size,
+            num_hashed_tokens,
         )
+        align = self.cache_hit_alignment_tokens
+        decode_boundary = min(num_tokens, num_hashed_tokens) // align * align
+        if align < self.block_size and decode_boundary > request.num_prompt_tokens:
+            boundary_tokens = decode_boundary
         if boundary_tokens <= 0 or boundary_tokens > num_tokens:
             return
         if boundary_tokens % self.block_size == 0:
@@ -1985,6 +1992,9 @@ class MambaManager(SingleTypeKVCacheManager):
             self._tips: dict[BlockHash, BlockHash | None] = {}
             self._req_hit: dict[str, BlockHash] = {}
             self._req_tip: dict[str, tuple[int, BlockHash]] = {}
+            # Latest decode boundary (token count, hash) whose state each
+            # request made reusable.
+            self._decode_boundary_states: dict[str, tuple[int, BlockHash]] = {}
 
     def add_local_computed_blocks(
         self,
@@ -2514,6 +2524,7 @@ class MambaManager(SingleTypeKVCacheManager):
             self._producer_partial_tail_reqs.pop(request_id, None)
             self._req_hit.pop(request_id, None)
             self._req_tip.pop(request_id, None)
+            self._decode_boundary_states.pop(request_id, None)
             # An offer is only guaranteed to hold committed bytes until the end
             # of the pass that made it. This request's blocks are going back to
             # the pool now, so drop its not-yet-offered hand-offs rather than
@@ -2541,11 +2552,18 @@ class MambaManager(SingleTypeKVCacheManager):
         *,
         replay_boundaries: Sequence[int],
     ) -> None:
+        # A decode boundary's state is either already there (a step in
+        # flight produced it, this step's forward overwrites it) or produced
+        # by this step's forward.
+        boundary_state_is_there = boundary_state_is_next = False
         if self.prefix_caching:
             chunk_range = self._req_chunk_ranges.pop(request.request_id, None)
             if chunk_range is not None:
                 query_start, query_end = chunk_range
                 self._record_mid_block_states(request, query_start, query_end)
+                if self._is_decode_boundary(request, num_tokens):
+                    boundary_state_is_there = query_start == num_tokens
+                    boundary_state_is_next = query_end == num_tokens
         num_cached_blocks_before = self.num_cached_block.get(request.request_id, 0)
         super().cache_blocks(
             request,
@@ -2556,8 +2574,13 @@ class MambaManager(SingleTypeKVCacheManager):
         num_cached_blocks_after = self.num_cached_block.get(request.request_id, 0)
         if self.prefix_caching:
             partial_hash = self._cache_partial_tail_block(
-                request, num_tokens, retention_interval=retention_interval
+                request,
+                num_tokens,
+                retention_interval=retention_interval,
+                decode_boundary=boundary_state_is_next,
             )
+            if partial_hash is None and boundary_state_is_there:
+                partial_hash = self._hold_decode_boundary_state(request, num_tokens)
             if partial_hash is not None:
                 self.cached_blocks_this_step.add(partial_hash)
         if num_cached_blocks_after > num_cached_blocks_before:
@@ -2585,6 +2608,70 @@ class MambaManager(SingleTypeKVCacheManager):
                             block.block_hash_num_tokens,
                         )
                     )
+
+    def _is_decode_boundary(self, request: Request, num_tokens: int) -> bool:
+        """Whether a request extending this one can resume at `num_tokens`:
+        a hit-aligned decode position inside a block whose hash is known and
+        whose state is not kept yet. Block ends are kept by
+        `_decode_resume_block_idx`."""
+        align = self.cache_hit_alignment_tokens
+        held = self._decode_boundary_states.get(request.request_id)
+        return (
+            align < self.block_size
+            and num_tokens > request.num_prompt_tokens
+            and num_tokens % align == 0
+            and num_tokens % self.block_size != 0
+            and num_tokens
+            <= len(request.block_hashes) * self.block_pool.hash_block_size
+            and (held is None or held[0] < num_tokens)
+        )
+
+    def _hold_decode_boundary_state(
+        self, request: Request, num_tokens: int
+    ) -> BlockHashWithGroupId | None:
+        """Copy the running state, which stands at the decode boundary
+        `num_tokens` until this step's forward, into a block of its own and
+        cache that block under the boundary's hash."""
+        pool = self.block_pool
+        blocks = self.req_to_blocks[request.request_id]
+        block_idx = num_tokens // self.block_size
+        # The copy is a cache entry the request does not need: leave the last
+        # free blocks to running requests.
+        if (
+            block_idx >= len(blocks)
+            or blocks[block_idx].is_null
+            or pool.get_num_free_blocks() <= pool.num_gpu_blocks // 50
+        ):
+            return None
+        source_block = blocks[block_idx]
+        (hold_block,) = pool.get_new_blocks(1)
+        # Both ends stay retained until the copy has run, as in `_apply_cow`.
+        self._pending_cow_copies.append((source_block, hold_block))
+        source_block.ref_cnt += 1
+        partial_hash = pool.cache_partial_block(
+            request=request,
+            block=hold_block,
+            num_tokens=num_tokens,
+            kv_cache_group_id=self.kv_cache_group_id,
+            block_size=self.block_size,
+        )
+        self._record_tip(request.request_id, hold_block)
+        self._record_decode_boundary_state(request, num_tokens)
+        return partial_hash
+
+    def _record_decode_boundary_state(self, request: Request, num_tokens: int) -> None:
+        """Note the request's latest kept decode boundary; the one before it
+        is superseded, so it is evicted first."""
+        pool = self.block_pool
+        prev = self._decode_boundary_states.get(request.request_id)
+        self._decode_boundary_states[request.request_id] = (
+            num_tokens,
+            request.block_hashes[num_tokens // pool.hash_block_size - 1],
+        )
+        if prev is not None and (
+            stale := pool.get_cached_block(prev[1], [self.kv_cache_group_id])
+        ):
+            pool.deprioritize_blocks(stale)
 
     def _decode_resume_block_idx(
         self, request_id: str, processed_tokens: int, num_prompt_tokens: int
@@ -2709,6 +2796,7 @@ class MambaManager(SingleTypeKVCacheManager):
         request: Request,
         num_tokens: int,
         retention_interval: int | None,
+        decode_boundary: bool = False,
     ) -> BlockHashWithGroupId | None:
         hash_block_size = self.block_pool.hash_block_size
         # Re-key the reserved block at its exported checkpoint boundary.
@@ -2771,11 +2859,19 @@ class MambaManager(SingleTypeKVCacheManager):
         # observed to stop, and where the scheduler already ends a chunk. Bounded
         # to the prompt chunk being computed -- during decode the target is the
         # running state block, mutated in place, which equals what its key
-        # promises only after that step's forward.
-        if num_tokens != latest_prompt_hash_boundary and not (
-            self.shared_prefix_checkpoint
-            and num_tokens == request.shared_prefix_boundary
-            and request.num_computed_tokens < num_tokens <= request.num_prompt_tokens
+        # promises only after that step's forward. A decode boundary that
+        # this step's forward produces is keyed the same way: the next step
+        # copies it out before its own forward.
+        if (
+            num_tokens != latest_prompt_hash_boundary
+            and not decode_boundary
+            and not (
+                self.shared_prefix_checkpoint
+                and num_tokens == request.shared_prefix_boundary
+                and request.num_computed_tokens
+                < num_tokens
+                <= request.num_prompt_tokens
+            )
         ):
             return None
 
@@ -2800,6 +2896,8 @@ class MambaManager(SingleTypeKVCacheManager):
         )
         if partial_hash is not None:
             self._record_tip(request.request_id, source_block)
+            if decode_boundary:
+                self._record_decode_boundary_state(request, num_tokens)
         if partial_hash is not None and num_tokens % self.block_size:
             self._partial_hit_reqs[request.request_id] = (block_idx, source_block)
             self.num_cached_block[request.request_id] = block_idx
