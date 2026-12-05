@@ -126,6 +126,9 @@ class _WorkerRequestState:
     pending_blocks: list[tuple[int, np.ndarray]] = field(default_factory=list)
     capture_cursor: int | None = None
     buffer_start: int = 0
+    # Rows computed here and not returned yet, from position `own_start` on.
+    own_rows: list[np.ndarray] = field(default_factory=list)
+    own_start: int = 0
     scheduled_cursor: int = 0
     emit_cursor: int = 0
     pending_outputs: int = 0
@@ -414,42 +417,49 @@ class InlineAuxOutputWorkerConnector(AuxOutputWorkerConnector):
             state.scheduled_cursor = token_start + num_tokens
             block_batches.append((state, completed))
 
-            if sampled > 0 and emit_start <= token_end:
-                if emit_start >= capture_start:
+            if sampled > 0 and emit_start >= capture_start:
+                if emit_start <= token_end:
                     outputs[request_id] = AuxRequestOutput(
                         emit_start, rows[emit_start - capture_start :]
                     )
                     state.emit_cursor = token_end
-                else:
-                    materialize_outputs.append((request_id, emit_start, token_end))
+                    state.own_rows.clear()
+                continue
+            # The store keeps the first rows written under a block's key,
+            # which another request may have computed: a request returns the
+            # rows of its own steps from here.
+            if not state.own_rows:
+                state.own_start = capture_start + skip
+            state.own_rows.append(rows[skip:])
+            if sampled > 0 and emit_start <= token_end:
+                materialize_outputs.append((request_id, emit_start, token_end))
 
         # A consumer may reuse a block produced earlier in the same batch.
         self._publish_blocks(block_batches)
 
         for request_id, emit_start, token_end in materialize_outputs:
             state = self._requests[request_id]
-            stored_end = (
-                min(token_end // block_size, len(state.aux_output_keys)) * block_size
+            own_start = state.own_start
+            rows = np.concatenate(state.own_rows)
+            state.own_rows.clear()
+            assert own_start + len(rows) == token_end, (
+                "auxiliary output rows of the request's own steps have a gap"
             )
-            if emit_start < stored_end:
+            if emit_start < own_start:
+                # Positions resumed past: the rows of the cached blocks.
+                assert own_start % block_size == 0 and own_start <= block_size * len(
+                    state.aux_output_keys
+                ), "auxiliary output resume position has no stored rows"
                 first_block = emit_start // block_size
                 stored = materialize_routed_experts(
                     store,
-                    state.aux_output_keys[first_block : stored_end // block_size],
+                    state.aux_output_keys[first_block : own_start // block_size],
                     shape_per_token=buffer.shape_per_token,
                     dtype=buffer.dtype,
                 )
-                local_start = emit_start % block_size
-                rows = stored[local_start : local_start + stored_end - emit_start]
-                if stored_end < token_end:
-                    suffix = buffer.read(
-                        request_id, stored_end, token_end, state.pending_blocks
-                    )
-                    rows = np.concatenate((rows, suffix))
+                rows = np.concatenate((stored[emit_start % block_size :], rows))
             else:
-                rows = buffer.read(
-                    request_id, emit_start, token_end, state.pending_blocks
-                )
+                rows = rows[emit_start - own_start :]
             outputs[request_id] = AuxRequestOutput(emit_start, rows)
             state.emit_cursor = token_end
         return outputs

@@ -310,6 +310,13 @@ class InlineAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
         return metadata
 
     def max_cache_hit(self, request: Request) -> int:
+        if self._hash_block_size < self._block_size:
+            # Rows are stored per hash block under the hash of its prefix.
+            # Requests that computed the same leading hash blocks separately
+            # share those keys but not the rows, so the rows stored under a
+            # hit's keys need not be those of the computation the hit reuses.
+            # Resume only where the request asks for no stored rows.
+            return min(self._emit_start(request), request.num_tokens - 1)
         num_blocks = 0
         for block, keys in self._kv_blocks(request.block_hashes):
             if block in self._kv_cached:
